@@ -10,7 +10,7 @@ from torchvision import datasets, transforms
 
 from src.models.checkpoints import load_model
 from src.models.cohisnet import multi_swin_kan_micro_patch4_window7_224 as create_model
-from src.engine.loops import train_one_epoch
+from src.engine.loops import resolve_precision, train_one_epoch
 
 
 def main(args):
@@ -19,6 +19,9 @@ def main(args):
             "Specify a positive training budget and nonnegative start epoch."
         )
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    precision = resolve_precision(device, args.precision)
+    scaler = torch.amp.GradScaler(enabled=precision == "fp16")
+    print(f"Training on {device} with {precision}")
     root = Path(args.data_path) / "train"
     if root.is_symlink():
         raise ValueError("Use a dedicated training directory, not a split alias.")
@@ -79,10 +82,11 @@ def main(args):
         scheduler.step(args.start_epoch)
     for epoch in range(args.start_epoch, args.start_epoch + args.epochs):
         lr = optimizer.param_groups[0]["lr"]
-        loss, acc = train_one_epoch(model, optimizer, loader, device, epoch)
+        loss, acc = train_one_epoch(model, optimizer, loader, device, epoch,
+                                    precision=precision, scaler=scaler)
         scheduler.step()
         with (out / "train.log").open("a", encoding="utf8") as log:
-            print(f"epoch={epoch} lr={lr} train_loss={loss} train_acc={acc}", file=log)
+            print(f"epoch={epoch} lr={lr} train_loss={loss} train_acc={acc} precision={precision}", file=log)
     model.training_epoch = epoch + 1
     torch.save(model, out / "final.pth")
     print(f"Completed {args.epochs} epochs. Saved {out / 'final.pth'}")
@@ -107,5 +111,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--start_epoch", type=int, default=0)
     parser.add_argument("--freeze-layers", action="store_true")
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto",
+                        help="Auto selects native BF16 or FP16 on CUDA and FP32 on CPU.")
     parser.add_argument("--device", default="cuda:0")
     main(parser.parse_args())

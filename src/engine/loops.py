@@ -139,72 +139,87 @@ def print_metrics_txt(metrics, file=None):
         file = sys.stdout  # 默认输出到控制台
     for key, value in metrics.items():
         file.write(f"{key}: {value}\n")
-def train_one_epoch(model, optimizer, data_loader, device, epoch, accumulation_steps=1):
-    """
-    训练一个 epoch 的改进版本。
-    支持混合精度训练、梯度累积、学习率调度器等功能。
 
-    参数:
-        model: 模型
-        optimizer: 优化器
-        data_loader: 数据加载器
-        device: 设备（如 'cuda' 或 'cpu'）
-        epoch: 当前 epoch
-        accumulation_steps: 梯度累积步数（默认每个批次更新一次）
 
-    返回:
-        train_loss: 平均训练损失
-        train_acc: 平均训练准确率
-    """
-    
+def resolve_precision(device, precision="auto"):
+    if device.type != "cuda":
+        if precision not in ("auto", "fp32"):
+            raise ValueError("Mixed precision requires CUDA.")
+        return "fp32"
+    if precision in ("auto", "bf16"):
+        with torch.cuda.device(device):
+            supported = torch.cuda.get_device_capability()[0] >= 8 and torch.cuda.is_bf16_supported()
+        if precision == "auto":
+            return "bf16" if supported else "fp16"
+        if not supported:
+            raise ValueError("This CUDA device does not support native BF16.")
+    if precision not in ("fp16", "bf16", "fp32"):
+        raise ValueError(f"Unknown precision: {precision}")
+    return precision
 
-    model.train()  # 设置模型为训练模式
-    loss_function = torch.nn.CrossEntropyLoss()  # 定义损失函数
-    accu_loss = torch.zeros(1).to(device)  # 累计损失
-    accu_num = torch.zeros(1).to(device)  # 累计预测正确的样本数
-    optimizer.zero_grad()  # 清空梯度
-    scaler = GradScaler(enabled=device.type == "cuda")  # 初始化 GradScaler，用于混合精度训练
 
-    sample_num = 0  # 累计样本数
-    data_loader = tqdm(data_loader, file=sys.stdout)  # 使用 tqdm 显示进度条
+def _forward_loss(model, images, labels, precision, epoch, step):
+    device = images.device
+    mixed = precision != "fp32"
+    dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+    # Replay stochastic layers and update BatchNorm only once on retry.
+    stats = [(b, b.clone()) for name, b in model.named_buffers()
+             if name.endswith(("running_mean", "running_var", "num_batches_tracked"))]
+    if mixed:
+        cpu_rng = torch.get_rng_state()
+        gpu_rng = torch.cuda.get_rng_state(device)
 
-    for step, data in enumerate(data_loader):
-        images, labels = data
-        sample_num += images.shape[0]  # 更新累计样本数
+    for attempt in range(2 if mixed else 1):
+        with autocast(device_type=device.type, dtype=dtype, enabled=mixed and attempt == 0):
+            logits = model(images)
+        loss = torch.nn.functional.cross_entropy(logits.float(), labels)
+        if torch.isfinite(loss) & torch.isfinite(logits).all():
+            return logits.detach().argmax(1), loss
+        del logits, loss
+        with torch.no_grad():
+            for buf, saved in stats:
+                buf.copy_(saved)
+        if mixed and not attempt:
+            torch.set_rng_state(cpu_rng)
+            torch.cuda.set_rng_state(gpu_rng, device)
+            print(f"epoch={epoch} batch={step} nonfinite {precision}, retrying in fp32", flush=True)
+    raise FloatingPointError(f"Nonfinite FP32 logits or loss at epoch={epoch} batch={step}")
 
-        # 混合精度训练
-        with autocast(device_type=device.type, enabled=device.type == "cuda"):  # 启用混合精度，指定设备类型
-            pred = model(images.to(device))  # 前向传播
-            pred_classes = torch.max(pred, dim=1)[1]  # 获取预测类别
-            accu_num += torch.eq(pred_classes, labels.to(device)).sum()  # 累计正确预测数
 
-            loss = loss_function(pred, labels.to(device))  # 计算损失
-            group_steps = min(accumulation_steps, len(data_loader) - (step // accumulation_steps) * accumulation_steps)
-            loss = loss / group_steps  # 梯度累积：损失归一化
+def train_one_epoch(model, optimizer, data_loader, device, epoch, accumulation_steps=1,
+                    precision="auto", scaler=None):
+    precision = resolve_precision(device, precision)
+    if scaler is None:
+        scaler = GradScaler(enabled=precision == "fp16")
+    model.train()
+    optimizer.zero_grad()
+    total_loss = correct = samples = 0
+    batches = tqdm(data_loader, file=sys.stdout)
+    for step, (images, labels) in enumerate(batches):
+        labels = labels.to(device)
+        pred, loss = _forward_loss(model, images.to(device), labels, precision, epoch, step)
+        group_start = step - step % accumulation_steps
+        group_size = min(accumulation_steps, len(batches) - group_start)
+        scaler.scale(loss / group_size).backward()
+        if step + 1 == group_start + group_size:
+            if not scaler.is_enabled():
+                norms = [torch.linalg.vector_norm(p.grad) for p in model.parameters()
+                         if p.grad is not None]
+                if not torch.isfinite(torch.stack(norms)).all():
+                    optimizer.zero_grad()
+                    raise FloatingPointError(f"Nonfinite gradient at epoch={epoch} batch={step}")
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad()
 
-        # 反向传播
-        scaler.scale(loss).backward()  # 缩放梯度并反向传播
+        samples += labels.numel()
+        correct += (pred == labels).sum().item()
+        total_loss += loss.item()
+        batches.desc = (f"[train epoch {epoch}] loss: {total_loss / (step + 1):.3f}, "
+                        f"acc: {correct / samples:.3f}")
+    return total_loss / len(batches), correct / samples
 
-        # 梯度累积：每 accumulation_steps 步更新一次参数
-        if (step + 1) % accumulation_steps == 0 or step + 1 == len(data_loader):
-            scaler.step(optimizer)  # 更新参数
-            scaler.update()  # 更新 GradScaler
-            optimizer.zero_grad()  # 清空梯度
 
-        accu_loss += loss.detach() * group_steps  # 恢复损失值并累计
-
-        # 更新进度条描述
-        data_loader.desc = "[train epoch {}] loss: {:.3f}, acc: {:.3f}".format(
-            epoch, accu_loss.item() / (step + 1), accu_num.item() / sample_num
-        )
-
-        # 检查损失是否为有限值
-        if not torch.isfinite(loss):
-            print('WARNING: non-finite loss, ending training ', loss)
-            sys.exit(1)
-
-    # 返回平均损失和准确率
-    return accu_loss.item() / (step + 1), accu_num.item() / sample_num
 @torch.no_grad()
 def evaluate(model, data_loader, device, epoch,txt):
     loss_function = torch.nn.CrossEntropyLoss()
